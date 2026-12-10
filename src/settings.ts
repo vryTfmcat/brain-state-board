@@ -13,7 +13,7 @@ export class BrainStateSettingTab extends PluginSettingTab {
   display(): void {
     const { containerEl } = this;
     containerEl.empty();
-    containerEl.createEl("h2", { text: "脑脑仪表盘 · 设置" });
+    new Setting(containerEl).setName("脑脑仪表盘 · 设置").setHeading();
 
     new Setting(containerEl)
       .setName("统一保存目录")
@@ -45,7 +45,7 @@ export class BrainStateSettingTab extends PluginSettingTab {
         }));
     }
 
-    containerEl.createEl("h3", { text: "近况聚合范围" });
+    new Setting(containerEl).setName("近况聚合范围").setHeading();
 
     new Setting(containerEl)
       .setName("每日日记目录")

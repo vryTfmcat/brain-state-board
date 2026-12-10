@@ -48,7 +48,7 @@ export function mountGaugeSlider(
     const t = ticksEl.createSpan({
       cls: options.kind === "bipolar" && pct === 50 ? "bsb-gauge-tick is-center" : "bsb-gauge-tick",
     });
-    t.style.left = `${pct}%`;
+    t.setCssStyles({ left: `${pct}%` });
   }
 
   const thumbEl = inner.createDiv({ cls: "bsb-gauge-thumb" });
@@ -64,26 +64,22 @@ export function mountGaugeSlider(
     const displayVal = currentValue ?? 0;
     const pct = valueToPercent(displayVal);
 
-    thumbEl.style.left = `${pct}%`;
+    thumbEl.setCssStyles({ left: `${pct}%` });
     root.setAttribute("aria-valuenow", isUnset ? "" : String(displayVal));
 
     if (isUnset) {
-      fillEl.style.width = "0%";
-      fillEl.style.left = "0%";
+      fillEl.setCssStyles({ width: "0%", left: "0%" });
       return;
     }
 
     if (options.kind === "bipolar") {
       if (displayVal >= 0) {
-        fillEl.style.left = "50%";
-        fillEl.style.width = `${Math.max(0, pct - 50)}%`;
+        fillEl.setCssStyles({ left: "50%", width: `${Math.max(0, pct - 50)}%` });
       } else {
-        fillEl.style.left = `${pct}%`;
-        fillEl.style.width = `${Math.max(0, 50 - pct)}%`;
+        fillEl.setCssStyles({ left: `${pct}%`, width: `${Math.max(0, 50 - pct)}%` });
       }
     } else {
-      fillEl.style.left = "0%";
-      fillEl.style.width = `${pct}%`;
+      fillEl.setCssStyles({ left: "0%", width: `${pct}%` });
     }
   };
 
