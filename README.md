@@ -1,4 +1,16 @@
-# 脑脑仪表盘
+# Brain State Board
+
+Track cognitive and physical state with sliders, keep task snapshots, and generate a local state summary.
+
+## Installation
+
+In Obsidian, open Settings → Community plugins, browse for **Brain State Board**, then install and enable it. For manual installation, download `main.js`, `manifest.json`, and `styles.css` from the [latest GitHub release](https://github.com/vryTfmcat/brain-state-board/releases/latest). Place them in `.obsidian/plugins/brain-state-board/` inside your vault, then reload Obsidian and enable the plugin.
+
+## Usage
+
+Open the dashboard from the ribbon or command palette. Choose a folder in your vault or accept the default `脑脑仪表盘/`. Adjust the sliders and use the timestamped snapshot action to add an entry to the monthly log. The current Markdown and JSON summaries, logs, and task snapshots use the same folder by default. Diary and task imports are optional.
+
+## 中文说明
 
 记录认知与身心状态，保存任务快照，并维护可供本地工具读取的状态摘要。也可从脑草稿导入分类卡片。
 
