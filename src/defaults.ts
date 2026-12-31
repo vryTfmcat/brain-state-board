@@ -19,6 +19,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   maxTodos: 20,
   recentExpiredDays: 7,
   includeAgentSurplusPool: true,
+  themeMode: "obsidian",
 };
 
 export function createDefaultTotalQuotaSlider(): SliderDef {
@@ -452,6 +453,7 @@ export function mergePluginData(raw: Partial<PluginData> | null | undefined): Pl
       typeof rawSettings.includeAgentSurplusPool === "boolean"
         ? rawSettings.includeAgentSurplusPool
         : defaults.settings.includeAgentSurplusPool,
+    themeMode: rawSettings.themeMode === "sketchbook" ? "sketchbook" : "obsidian",
   };
 
   const rawQuota = raw.quotaGroup;

@@ -8,7 +8,7 @@ import {
   type WorkspaceLeaf,
 } from "obsidian";
 import { createTaskPanel, createTaskPanelFromSortingCard } from "./defaults.ts";
-import { mountGaugeSlider } from "./gauge-slider.ts";
+import { createIconSvg, type IconName } from "./icons.ts";
 import {
   describeSliderPosition,
   evaluateQuotaTotal,
@@ -18,6 +18,15 @@ import {
   parseTodoMarkdown,
   renderTaskSnapshotMarkdown,
 } from "./state-compiler.ts";
+import {
+  getGlobalWidgetMeta,
+  getTaskWidgetMeta,
+  mountPushStampButton,
+  mountTactileWidget,
+  type PushStampHandle,
+  type TactileControlHandle,
+  type TactileWidgetMeta,
+} from "./tactile-widgets.ts";
 import type BrainStatePlugin from "./main.ts";
 import type {
   ImportedSortingCard,
@@ -41,6 +50,12 @@ function uid(prefix: string): string {
 function formatTtlLabel(hours: number): string {
   if (hours >= 24 && hours % 24 === 0) return `${hours / 24}天`;
   return `${hours}小时`;
+}
+
+function makeIconBtnContent(btn: HTMLElement, icon: IconName, label: string, iconSize = 13): void {
+  btn.empty();
+  btn.appendChild(createIconSvg(icon, iconSize));
+  if (label) btn.createSpan({ text: label });
 }
 
 class TodoTaskPickerModal extends FuzzySuggestModal<ParsedTodoSummary> {
@@ -88,7 +103,7 @@ class SortingCardPickerModal extends FuzzySuggestModal<SortingCardChoice> {
   }
 
   getItemText(item: SortingCardChoice): string {
-    const zoneLabel = item.zone ? item.zone.title : "🌊 思绪浅滩";
+    const zoneLabel = item.zone ? item.zone.title : "思绪浅滩";
     const notePart = item.card.note?.trim() ? ` - ${item.card.note.trim()}` : "";
     return `[${zoneLabel}] ${item.card.title}${notePart}`;
   }
@@ -103,11 +118,19 @@ export class BrainStateView extends ItemView {
 
   private statusEl: HTMLElement | null = null;
   private bodyEl: HTMLElement | null = null;
+  private themeToggleBtn: HTMLButtonElement | null = null;
+  private footerModeTagEl: HTMLElement | null = null;
+  private footerDotsEl: HTMLElement | null = null;
+  private stampStatusBadgeEl: HTMLElement | null = null;
+  private stampCaptionEl: HTMLElement | null = null;
+  private lastStampTime: string | null = null;
   private tabButtons = new Map<"global" | "task", HTMLButtonElement>();
   private sliderRowUpdaterMap = new Map<string, () => void>();
   private totalQuotaUpdater: (() => void) | null = null;
   private snapshotPreEl: HTMLElement | null = null;
   private historyTimers = new Map<string, number>();
+  private activeWidgetHandles: TactileControlHandle[] = [];
+  private activeStampHandle: PushStampHandle | null = null;
 
   constructor(leaf: WorkspaceLeaf, plugin: BrainStatePlugin) {
     super(leaf);
@@ -131,10 +154,44 @@ export class BrainStateView extends ItemView {
   }
 
   async onClose(): Promise<void> {
+    this.cleanupWidgets();
     for (const timer of this.historyTimers.values()) {
       window.clearTimeout(timer);
     }
     this.historyTimers.clear();
+  }
+
+  private cleanupWidgets(): void {
+    for (const handle of this.activeWidgetHandles) {
+      handle.destroy();
+    }
+    this.activeWidgetHandles = [];
+    if (this.activeStampHandle) {
+      this.activeStampHandle.destroy();
+      this.activeStampHandle = null;
+    }
+    this.stampStatusBadgeEl = null;
+    this.stampCaptionEl = null;
+    this.footerDotsEl = null;
+  }
+
+  public applyThemeMode(): void {
+    const mode = this.plugin.data.settings.themeMode === "sketchbook" ? "sketchbook" : "obsidian";
+    this.contentEl.dataset.bsbTheme = mode;
+    if (this.themeToggleBtn) {
+      const label = mode === "sketchbook" ? "暖纸手绘" : "跟随主题";
+      makeIconBtnContent(this.themeToggleBtn, "palette", label, 13);
+      this.themeToggleBtn.setAttribute(
+        "title",
+        mode === "sketchbook"
+          ? "当前为 Peach Soda 手绘暖纸皮肤，点击切换回跟随 Obsidian 主题"
+          : "当前跟随 Obsidian 浅/深色主题，点击切换为 Peach Soda 手绘暖纸皮肤",
+      );
+      this.themeToggleBtn.toggleClass("is-accent-pill", mode === "sketchbook");
+    }
+    if (this.footerModeTagEl) {
+      this.footerModeTagEl.setText(mode === "sketchbook" ? "PEACH SODA EDITION" : "OBSIDIAN THEME");
+    }
   }
 
   public switchTab(tab: "global" | "task"): void {
@@ -150,11 +207,14 @@ export class BrainStateView extends ItemView {
     if (!this.statusEl) return;
     const summary = this.plugin.lastSyncSummary;
     if (!summary) {
-      this.statusEl.setText("尚未同步状态库");
+      this.statusEl.setText("未同步");
+      this.statusEl.setAttribute("title", "尚未同步状态库，点击立即同步");
       return;
     }
-    this.statusEl.setText(
-      `已同步 ${summary.timeText} · 有效滑块 ${summary.activeSliders} · 日记 ${summary.diaries} 天 · 待办 ${summary.todos} 条`,
+    this.statusEl.setText(`${summary.timeText} · ${summary.activeSliders} 项`);
+    this.statusEl.setAttribute(
+      "title",
+      `已同步 ${summary.timeText} · 有效滑块 ${summary.activeSliders} · 日记 ${summary.diaries} 天 · 待办 ${summary.todos} 条（点击刷新）`,
     );
   }
 
@@ -164,7 +224,22 @@ export class BrainStateView extends ItemView {
     }
     this.totalQuotaUpdater?.();
     this.refreshStatusSummary();
+    this.refreshFooterDots();
     this.refreshTaskSnapshotPreview();
+  }
+
+  private refreshFooterDots(): void {
+    if (!this.footerDotsEl) return;
+    this.footerDotsEl.empty();
+    const nowMs = Date.now();
+    const cogSliders = this.plugin.data.sliders.filter((s) => s.category === "cognitive");
+    for (const s of cogSliders) {
+      const ev = evaluateSlider(s, nowMs, this.plugin.data.settings.recentExpiredDays);
+      const dot = this.footerDotsEl.createSpan({ cls: "bsb-footer-dot" });
+      dot.toggleClass("is-active", ev.status === "active");
+      dot.toggleClass("is-expired", ev.status === "recent_expired" || ev.status === "expired");
+      dot.setAttribute("title", `${s.name}：${ev.positionSummary}`);
+    }
   }
 
   public refreshTaskSnapshotPreview(): void {
@@ -206,40 +281,54 @@ export class BrainStateView extends ItemView {
     root.empty();
     root.addClass("bsb-root");
 
-    // Top Header
+    // Compact Single-Row SketchLab Header
     const header = root.createDiv({ cls: "bsb-header" });
     const titleGroup = header.createDiv({ cls: "bsb-header-left" });
-    titleGroup.createSpan({ cls: "bsb-title", text: "脑脑仪表盘" });
+
+    const titleWrap = titleGroup.createDiv({ cls: "bsb-title-wrap" });
+    titleWrap.createSpan({ cls: "bsb-title", text: "脑脑状态控制面板" });
 
     const tabBar = titleGroup.createDiv({ cls: "bsb-tabs" });
     this.tabButtons.clear();
-    const tabs: Array<{ id: "global" | "task"; label: string }> = [
-      { id: "global", label: "🌐 全局状态" },
-      { id: "task", label: "🎯 单任务状态" },
+    const tabs: Array<{ id: "global" | "task"; label: string; icon: IconName }> = [
+      { id: "global", label: "全局状态", icon: "globe" },
+      { id: "task", label: "单任务状态", icon: "target" },
     ];
     for (const t of tabs) {
-      const btn = tabBar.createEl("button", { cls: "bsb-tab-btn", text: t.label });
+      const btn = tabBar.createEl("button", { type: "button", cls: "bsb-tab-btn" });
+      makeIconBtnContent(btn, t.icon, t.label, 13);
       btn.toggleClass("is-active", this.plugin.data.activeTab === t.id);
       btn.addEventListener("click", () => this.switchTab(t.id));
       this.tabButtons.set(t.id, btn);
     }
 
-    this.statusEl = titleGroup.createSpan({ cls: "bsb-sync-status" });
-    this.refreshStatusSummary();
-
     const headerActions = header.createDiv({ cls: "bsb-header-actions" });
-    const syncBtn = headerActions.createEl("button", { cls: "bsb-btn", text: "立即同步" });
+
+    const syncBtn = headerActions.createEl("button", {
+      type: "button",
+      cls: "bsb-pill-btn bsb-sync-pill",
+    });
+    syncBtn.appendChild(createIconSvg("refresh", 12));
+    this.statusEl = syncBtn.createSpan({ cls: "bsb-sync-status" });
+    this.refreshStatusSummary();
     syncBtn.addEventListener("click", async () => {
       syncBtn.disabled = true;
+      syncBtn.addClass("is-spinning");
       try {
         await this.plugin.syncStateDb(true);
         new Notice("已同步个人状态库");
       } finally {
         syncBtn.disabled = false;
+        syncBtn.removeClass("is-spinning");
       }
     });
 
-    const openMdBtn = headerActions.createEl("button", { cls: "bsb-btn", text: "查看当前状态.md" });
+    const openMdBtn = headerActions.createEl("button", {
+      type: "button",
+      cls: "bsb-pill-btn",
+      attr: { title: "打开当前状态.md" },
+    });
+    makeIconBtnContent(openMdBtn, "file-text", "状态.md", 12);
     openMdBtn.addEventListener("click", async () => {
       const mdPath = normalizePath(`${this.plugin.data.settings.stateDir}/当前状态.md`);
       let file = this.app.vault.getAbstractFileByPath(mdPath);
@@ -255,11 +344,24 @@ export class BrainStateView extends ItemView {
       }
     });
 
+    this.themeToggleBtn = headerActions.createEl("button", {
+      type: "button",
+      cls: "bsb-pill-btn",
+    });
+    this.themeToggleBtn.addEventListener("click", () => {
+      const curr = this.plugin.data.settings.themeMode === "sketchbook" ? "sketchbook" : "obsidian";
+      this.plugin.data.settings.themeMode = curr === "sketchbook" ? "obsidian" : "sketchbook";
+      this.applyThemeMode();
+      void this.plugin.saveDataOnly();
+    });
+
     this.bodyEl = root.createDiv({ cls: "bsb-main-scroll" });
+    this.applyThemeMode();
     this.renderActiveTabBody();
   }
 
   private renderActiveTabBody(): void {
+    this.cleanupWidgets();
     const body = this.bodyEl;
     if (!body) return;
     body.empty();
@@ -277,74 +379,90 @@ export class BrainStateView extends ItemView {
   private renderGlobalTab(parent: HTMLElement): void {
     const container = parent.createDiv({ cls: "bsb-global-wrap" });
 
-    // Sticky top bar
-    const subBar = container.createDiv({ cls: "bsb-left-subbar" });
-    subBar.createSpan({
-      cls: "bsb-subbar-hint",
-      text: `原始滑块记录 → ${this.plugin.data.settings.sliderRecordDir} · 状态库 → ${this.plugin.data.settings.stateDir}`,
-    });
-    const saveSlidersBtn = subBar.createEl("button", {
-      cls: "bsb-btn bsb-btn-primary",
-      text: "📌 时间戳保存滑块记录",
-    });
-    saveSlidersBtn.addEventListener("click", async () => {
-      saveSlidersBtn.disabled = true;
-      try {
-        await this.plugin.saveSlidersNow();
-      } finally {
-        saveSlidersBtn.disabled = false;
-      }
-    });
-
     const sliders = this.plugin.data.sliders;
-    const bodyTimeSliders = sliders.filter((s) => s.category === "cognitive" && s.group === "body_time");
-    const intentCollabSliders = sliders.filter(
-      (s) => s.category === "cognitive" && s.group !== "body_time",
-    );
-    const quotaSliders = sliders.filter((s) => s.category === "quota");
-    const customSliders = sliders.filter((s) => s.category === "custom");
+    const byId = new Map(sliders.map((s) => [s.id, s]));
 
-    // Section 1: 身心与时间窗
-    if (bodyTimeSliders.length > 0) {
-      const sec1 = container.createDiv({ cls: "bsb-section" });
-      sec1.createDiv({ cls: "bsb-section-head" }).createEl("h3", { text: "身心与时间窗" });
-      for (const s of bodyTimeSliders) {
-        this.renderGlobalSliderRow(sec1, s, false);
+    // Section 1: 身心与时间窗 — Balanced 2×2 tactile bento grid
+    const sec1 = container.createDiv({ cls: "bsb-section" });
+    sec1.createDiv({ cls: "bsb-section-head" }).createEl("h3", { text: "身心与时间窗" });
+    const grid1 = sec1.createDiv({ cls: "bsb-bento-grid" });
+
+    const bodyOrder = ["cog-body-energy", "cog-bandwidth", "cog-time-window"];
+    const bodySeen = new Set<string>();
+    for (const id of bodyOrder) {
+      const s = byId.get(id);
+      if (s) {
+        bodySeen.add(s.id);
+        this.renderGlobalTactileCard(grid1, s, false, getGlobalWidgetMeta(s));
+      }
+    }
+    // 04 · BUTTON — Chunky 3D "盖章记一笔" snapshot push-button
+    this.renderStampActionCard(grid1);
+
+    // Render any unexpected extra body_time sliders cleanly
+    const extraBody = sliders.filter(
+      (s) => s.category === "cognitive" && s.group === "body_time" && !bodySeen.has(s.id),
+    );
+    for (let i = 0; i < extraBody.length; i++) {
+      this.renderGlobalTactileCard(grid1, extraBody[i], false, getGlobalWidgetMeta(extraBody[i], 10 + i));
+    }
+
+    // Section 2: 意图与协作状态 — 2-column Bento grid (RADIO spans 2 cols)
+    const intentOrder = ["cog-ai-depth", "cog-friction", "cog-goal-clarity", "cog-diverge", "cog-maint-vs-build"];
+    const intentSliders: SliderDef[] = [];
+    const intentSeen = new Set<string>();
+    for (const id of intentOrder) {
+      const s = byId.get(id);
+      if (s) {
+        intentSeen.add(s.id);
+        intentSliders.push(s);
+      }
+    }
+    for (const s of sliders) {
+      if (s.category === "cognitive" && s.group !== "body_time" && !intentSeen.has(s.id)) {
+        intentSliders.push(s);
       }
     }
 
-    // Section 2: 意图与推进状态
-    if (intentCollabSliders.length > 0) {
+    if (intentSliders.length > 0) {
       const sec2 = container.createDiv({ cls: "bsb-section" });
-      sec2.createDiv({ cls: "bsb-section-head" }).createEl("h3", { text: "意图与推进状态" });
-      for (const s of intentCollabSliders) {
-        this.renderGlobalSliderRow(sec2, s, false);
-      }
+      sec2.createDiv({ cls: "bsb-section-head" }).createEl("h3", { text: "意图与协作状态" });
+      const grid2 = sec2.createDiv({ cls: "bsb-bento-grid" });
+      intentSliders.forEach((s, idx) => {
+        this.renderGlobalTactileCard(grid2, s, false, getGlobalWidgetMeta(s, 5 + idx));
+      });
     }
 
     // Section 3: Collapsible Agent Quota Anxiety
+    const quotaSliders = sliders.filter((s) => s.category === "quota");
     const quotaSec = container.createDiv({ cls: "bsb-section" });
     const quotaHead = quotaSec.createDiv({ cls: "bsb-section-head" });
     const quotaHeadLeft = quotaHead.createDiv({ cls: "bsb-head-left" });
     quotaHeadLeft.createEl("h3", { text: "Agent 额度焦虑" });
 
-    const collapseBtn = quotaHeadLeft.createEl("button", { cls: "bsb-btn-sm" });
+    const collapseBtn = quotaHeadLeft.createEl("button", { type: "button", cls: "bsb-btn-sm" });
     const updateCollapseLabel = () => {
       const collapsed = this.plugin.data.quotaGroup.collapsed;
-      collapseBtn.setText(collapsed ? `▸ 展开分项 (${quotaSliders.length})` : "▾ 收起分项");
+      makeIconBtnContent(
+        collapseBtn,
+        collapsed ? "chevron-right" : "chevron-down",
+        collapsed ? `展开分项 (${quotaSliders.length})` : "收起分项",
+        12,
+      );
     };
     updateCollapseLabel();
 
     const jumpOpsBtn = quotaHead.createEl("button", {
+      type: "button",
       cls: "bsb-btn-sm bsb-jump-btn",
-      text: "↗ 镜头2·多机与Agent",
       attr: { title: "跳转到 AI 任务规划与日历工作台的镜头2（多机与 Agent 协同）" },
     });
+    makeIconBtnContent(jumpOpsBtn, "arrow-up-right", "镜头2 · 多机与Agent", 12);
     jumpOpsBtn.addEventListener("click", () => {
       void this.jumpToWorkbenchOps();
     });
 
-    this.renderTotalQuotaRow(quotaSec);
+    this.renderTotalQuotaCard(quotaSec);
 
     const quotaChildren = quotaSec.createDiv({ cls: "bsb-quota-children" });
     quotaChildren.toggleClass("is-hidden", this.plugin.data.quotaGroup.collapsed);
@@ -355,13 +473,36 @@ export class BrainStateView extends ItemView {
       void this.plugin.saveDataOnly();
     });
 
+    const quotaGrid = quotaChildren.createDiv({ cls: "bsb-quota-grid" });
+    quotaSliders.forEach((s, idx) => {
+      const meta: TactileWidgetMeta = {
+        code: `Q${idx + 1} · JELLY`,
+        widgetType: "jelly",
+        accent: idx % 3 === 0 ? "peach" : idx % 3 === 1 ? "mint" : "lavender",
+        tape: "none",
+      };
+      this.renderGlobalTactileCard(
+        quotaGrid,
+        s,
+        true,
+        meta,
+        () => {
+          if (!this.plugin.data.quotaGroup.manualOverride) {
+            this.totalQuotaUpdater?.();
+          }
+        },
+        true,
+      );
+    });
+
     const addAgentRow = quotaChildren.createDiv({ cls: "bsb-inline-add bsb-inline-add-row" });
     const agentInput = addAgentRow.createEl("input", {
       type: "text",
       cls: "bsb-mini-input",
       attr: { placeholder: "新 Agent 名称（如 Cursor）" },
     });
-    const addAgentBtn = addAgentRow.createEl("button", { cls: "bsb-btn-sm", text: "+ 添加 Agent" });
+    const addAgentBtn = addAgentRow.createEl("button", { type: "button", cls: "bsb-btn-sm" });
+    makeIconBtnContent(addAgentBtn, "plus", "添加 Agent", 12);
     const submitAddAgent = () => {
       const target = agentInput.value.trim();
       if (!target) return;
@@ -389,19 +530,13 @@ export class BrainStateView extends ItemView {
       if (e.key === "Enter" && !e.isComposing) submitAddAgent();
     });
 
-    for (const s of quotaSliders) {
-      this.renderGlobalSliderRow(quotaChildren, s, true, () => {
-        if (!this.plugin.data.quotaGroup.manualOverride) {
-          this.totalQuotaUpdater?.();
-        }
-      });
-    }
-
     // Section 4: Custom Sliders
+    const customSliders = sliders.filter((s) => s.category === "custom");
     const customSec = container.createDiv({ cls: "bsb-section" });
     const customHead = customSec.createDiv({ cls: "bsb-section-head" });
     customHead.createEl("h3", { text: "自定义滑块" });
-    const toggleCustomBtn = customHead.createEl("button", { cls: "bsb-btn-sm", text: "+ 新建自定义滑块" });
+    const toggleCustomBtn = customHead.createEl("button", { type: "button", cls: "bsb-btn-sm" });
+    makeIconBtnContent(toggleCustomBtn, "plus", "新建自定义滑块", 12);
 
     const customForm = customSec.createDiv({ cls: "bsb-custom-form is-hidden" });
     toggleCustomBtn.addEventListener("click", () => {
@@ -417,10 +552,78 @@ export class BrainStateView extends ItemView {
     if (customSliders.length === 0) {
       customSec.createDiv({ cls: "bsb-empty-hint", text: "暂无自定义滑块，可随时按当前需要新建。" });
     } else {
-      for (const s of customSliders) {
-        this.renderGlobalSliderRow(customSec, s, true);
-      }
+      const customGrid = customSec.createDiv({ cls: "bsb-bento-grid" });
+      customSliders.forEach((s, idx) => {
+        this.renderGlobalTactileCard(customGrid, s, true, getGlobalWidgetMeta(s, 10 + idx));
+      });
     }
+
+    this.renderFooter(container);
+  }
+
+  private renderStampActionCard(container: HTMLElement): void {
+    const card = container.createDiv({ cls: "bsb-card bsb-stamp-card is-accent-peach" });
+
+    const top = card.createDiv({ cls: "bsb-card-top" });
+    const titleBlock = top.createDiv({ cls: "bsb-card-title-block" });
+    titleBlock.createSpan({ cls: "bsb-card-code", text: "04 · BUTTON" });
+    titleBlock.createSpan({ cls: "bsb-card-title", text: "时间戳留档" });
+
+    this.stampStatusBadgeEl = top.createSpan({
+      cls: "bsb-status-pill is-ready",
+      text: this.lastStampTime ? `SAVED ${this.lastStampTime}` : "READY",
+    });
+
+    const stage = card.createDiv({ cls: "bsb-stamp-stage" });
+    this.activeStampHandle = mountPushStampButton(stage, {
+      label: "盖章记一笔",
+      savedLabel: "已盖章 ✓",
+      onPress: async () => {
+        await this.plugin.saveSlidersNow();
+        const now = new Date();
+        const hh = String(now.getHours()).padStart(2, "0");
+        const mm = String(now.getMinutes()).padStart(2, "0");
+        this.lastStampTime = `${hh}:${mm}`;
+        if (this.stampStatusBadgeEl) {
+          this.stampStatusBadgeEl.setText(`SAVED ${this.lastStampTime}`);
+          this.stampStatusBadgeEl.addClass("is-saved");
+          this.stampStatusBadgeEl.removeClass("is-ready");
+        }
+        if (this.stampCaptionEl) {
+          this.stampCaptionEl.setText(`上次盖章 ${this.lastStampTime} · 已写入月度 MD 与 JSONL`);
+        }
+      },
+    });
+
+    const bottom = card.createDiv({ cls: "bsb-card-bottom" });
+    this.stampCaptionEl = bottom.createSpan({
+      cls: "bsb-value-readout",
+      text: this.lastStampTime
+        ? `上次盖章 ${this.lastStampTime} · 已写入月度 MD 与 JSONL`
+        : "按下按钮，给此刻全局状态盖章存档",
+    });
+  }
+
+  private renderFooter(container: HTMLElement): void {
+    const footer = container.createDiv({ cls: "bsb-footer" });
+    const left = footer.createDiv({ cls: "bsb-footer-left" });
+    left.createSpan({ cls: "bsb-footer-mono", text: "spring ODE · 0 PNGs" });
+    left.createSpan({
+      cls: "bsb-footer-paths",
+      text: `记录 → ${this.plugin.data.settings.sliderRecordDir} · 状态库 → ${this.plugin.data.settings.stateDir}`,
+      attr: {
+        title: `原始滑块记录目录：${this.plugin.data.settings.sliderRecordDir}\n个人状态库目录：${this.plugin.data.settings.stateDir}`,
+      },
+    });
+
+    this.footerDotsEl = footer.createDiv({ cls: "bsb-footer-dots" });
+    this.refreshFooterDots();
+
+    const mode = this.plugin.data.settings.themeMode === "sketchbook" ? "sketchbook" : "obsidian";
+    this.footerModeTagEl = footer.createSpan({
+      cls: "bsb-footer-mono",
+      text: mode === "sketchbook" ? "PEACH SODA EDITION" : "OBSIDIAN THEME",
+    });
   }
 
   private renderCustomSliderForm(
@@ -428,7 +631,10 @@ export class BrainStateView extends ItemView {
     onCreate: (slider: SliderDef) => void,
     defaultTtl = 12,
   ): void {
-    const nameIn = formEl.createEl("input", { type: "text", attr: { placeholder: "滑块名称（如：熬夜电量）" } });
+    const nameIn = formEl.createEl("input", {
+      type: "text",
+      attr: { placeholder: "滑块名称（如：熬夜电量）" },
+    });
     const kindRow = formEl.createDiv({ cls: "bsb-form-row" });
     const kindSel = kindRow.createEl("select");
     kindSel.createEl("option", { value: "bipolar", text: "双向滑块（左 ↔ 中 ↔ 右）" });
@@ -451,7 +657,11 @@ export class BrainStateView extends ItemView {
       centerIn.placeholder = isUnipolar ? "（单向无中间词）" : "中间词";
     });
 
-    const createBtn = formEl.createEl("button", { cls: "bsb-btn bsb-btn-primary", text: "添加滑块" });
+    const createBtn = formEl.createEl("button", {
+      type: "button",
+      cls: "bsb-btn bsb-btn-primary",
+      text: "添加滑块",
+    });
     createBtn.addEventListener("click", () => {
       const name = nameIn.value.trim();
       const leftLabel = leftIn.value.trim() || "低";
@@ -477,46 +687,67 @@ export class BrainStateView extends ItemView {
     });
   }
 
-  private renderTotalQuotaRow(container: HTMLElement): void {
+  private renderTotalQuotaCard(container: HTMLElement): void {
     const qGroup = this.plugin.data.quotaGroup;
     const totalSlider = qGroup.totalSlider;
-    const card = container.createDiv({ cls: "bsb-slider-card bsb-total-quota-card" });
+    const card = container.createDiv({ cls: "bsb-card bsb-total-quota-card is-accent-peach" });
 
-    const top = card.createDiv({ cls: "bsb-slider-top" });
-    const titleWrap = top.createDiv({ cls: "bsb-slider-title-wrap" });
-    titleWrap.createSpan({ cls: "bsb-slider-name", text: totalSlider.name });
-    const modeBadge = titleWrap.createSpan({ cls: "bsb-mode-badge" });
+    const top = card.createDiv({ cls: "bsb-card-top" });
+    const titleBlock = top.createDiv({ cls: "bsb-card-title-block" });
+    titleBlock.createSpan({ cls: "bsb-card-code", text: "QUOTA · SUMMARY" });
+    const titleLine = titleBlock.createDiv({ cls: "bsb-card-title-line" });
+    titleLine.createSpan({ cls: "bsb-card-title", text: totalSlider.name });
+    const modeBadge = titleLine.createSpan({ cls: "bsb-mode-badge" });
 
-    const metaWrap = top.createDiv({ cls: "bsb-slider-meta" });
-    const statusBadge = metaWrap.createSpan({ cls: "bsb-ttl-badge" });
+    const statusBadge = top.createSpan({ cls: "bsb-status-pill" });
 
-    const ttlSelect = metaWrap.createEl("select", { cls: "bsb-ttl-select", attr: { title: "手动模式下有效期" } });
+    const widgetWrap = card.createDiv({ cls: "bsb-card-body" });
+    let handle!: TactileControlHandle;
+
+    const notePreview = card.createDiv({ cls: "bsb-note-chip is-hidden" });
+
+    const bottom = card.createDiv({ cls: "bsb-card-bottom" });
+    const valueText = bottom.createSpan({ cls: "bsb-value-readout" });
+
+    const actions = bottom.createDiv({ cls: "bsb-card-actions" });
+    const restoreAutoBtn = actions.createEl("button", {
+      type: "button",
+      cls: "bsb-icon-btn bsb-restore-btn",
+      attr: { title: "切换回根据各 Agent 分项自动计算" },
+    });
+    makeIconBtnContent(restoreAutoBtn, "rotate-ccw", "恢复自动", 11);
+
+    const drawerBtn = actions.createEl("button", {
+      type: "button",
+      cls: "bsb-icon-btn",
+      attr: { title: "展开/收起备注与有效期" },
+    });
+    drawerBtn.appendChild(createIconSvg("note", 12));
+
+    const drawer = card.createDiv({ cls: "bsb-card-drawer is-hidden" });
+    const ttlSelect = drawer.createEl("select", {
+      cls: "bsb-ttl-select",
+      attr: { title: "手动模式下有效期" },
+    });
     for (const h of TTL_OPTIONS) {
       const opt = ttlSelect.createEl("option", { value: String(h), text: formatTtlLabel(h) });
       if (h === totalSlider.ttlHours) opt.selected = true;
     }
-
-    const restoreAutoBtn = metaWrap.createEl("button", {
-      cls: "bsb-icon-btn bsb-restore-btn",
-      text: "恢复自动",
-      attr: { title: "切换回根据各 Agent 分项自动计算" },
-    });
-
-    let gaugeHandle!: ReturnType<typeof mountGaugeSlider>;
-
-    const labels = card.createDiv({ cls: "bsb-axis-labels" });
-    labels.createSpan({ cls: "bsb-axis-left", text: totalSlider.leftLabel });
-    labels.createSpan({ cls: "bsb-axis-center", text: totalSlider.centerLabel ?? "无焦虑" });
-    labels.createSpan({ cls: "bsb-axis-right", text: totalSlider.rightLabel });
-
-    const bottom = card.createDiv({ cls: "bsb-slider-bottom" });
-    const valueText = bottom.createSpan({ cls: "bsb-value-readout" });
-    const noteInput = bottom.createEl("input", {
+    const noteInput = drawer.createEl("input", {
       type: "text",
       cls: "bsb-note-input",
       attr: { placeholder: "总额度备注（可选）" },
     });
     noteInput.value = totalSlider.note;
+
+    const toggleDrawer = () => {
+      const opening = drawer.hasClass("is-hidden");
+      drawer.toggleClass("is-hidden", !opening);
+      drawerBtn.toggleClass("is-active", opening);
+      if (opening) noteInput.focus();
+    };
+    drawerBtn.addEventListener("click", toggleDrawer);
+    notePreview.addEventListener("click", toggleDrawer);
 
     const updateTotalInPlace = () => {
       const quotaSliders = this.plugin.data.sliders.filter((s) => s.category === "quota");
@@ -534,13 +765,13 @@ export class BrainStateView extends ItemView {
       card.toggleClass("is-active", ev.status === "active");
 
       if (summary.mode === "manual") {
-        modeBadge.setText("手动设定");
+        modeBadge.setText("手动");
         modeBadge.addClass("is-manual");
         restoreAutoBtn.removeClass("is-hidden");
         ttlSelect.removeClass("is-hidden");
       } else {
         modeBadge.setText(
-          summary.activeAgentCount > 0 ? `自动汇总 (${summary.activeAgentCount}个Agent)` : "自动汇总",
+          summary.activeAgentCount > 0 ? `自动 · ${summary.activeAgentCount}个` : "自动汇总",
         );
         modeBadge.removeClass("is-manual");
         restoreAutoBtn.addClass("is-hidden");
@@ -555,16 +786,24 @@ export class BrainStateView extends ItemView {
         statusBadge.setText("已过期");
       }
 
-      gaugeHandle.setValue(ev.value);
+      handle.setValue(ev.value);
       valueText.setText(ev.value === null ? "拖动可手动设定，或展开设分项" : ev.positionSummary);
+
+      const trimmedNote = totalSlider.note.trim();
+      notePreview.toggleClass("is-hidden", !trimmedNote);
+      notePreview.setText(trimmedNote ? `备注：${trimmedNote}` : "");
+      drawerBtn.toggleClass("has-note", Boolean(trimmedNote));
     };
 
-    const trackWrap = card.createDiv({ cls: "bsb-track-wrap" });
-    card.insertBefore(trackWrap, labels);
-    gaugeHandle = mountGaugeSlider(trackWrap, {
+    handle = mountTactileWidget(widgetWrap, {
       kind: "bipolar",
+      widgetType: "jelly",
+      accent: "peach",
       initialValue: totalSlider.value,
       ariaLabel: totalSlider.name,
+      leftLabel: totalSlider.leftLabel,
+      centerLabel: totalSlider.centerLabel ?? "无焦虑",
+      rightLabel: totalSlider.rightLabel,
       onInput: (val) => {
         qGroup.manualOverride = true;
         totalSlider.value = val;
@@ -576,6 +815,7 @@ export class BrainStateView extends ItemView {
         this.plugin.scheduleSaveAndSync();
       },
     });
+    this.activeWidgetHandles.push(handle);
 
     this.totalQuotaUpdater = updateTotalInPlace;
     updateTotalInPlace();
@@ -604,25 +844,78 @@ export class BrainStateView extends ItemView {
     });
   }
 
-  private renderGlobalSliderRow(
+  private renderGlobalTactileCard(
     container: HTMLElement,
     slider: SliderDef,
     deletable: boolean,
+    meta: TactileWidgetMeta,
     onChangeSideEffect?: () => void,
+    compact = false,
   ): void {
-    const card = container.createDiv({ cls: "bsb-slider-card" });
+    const classes = ["bsb-card", `is-accent-${meta.accent}`];
+    if (compact) classes.push("is-compact");
+    if (meta.spanTwo) classes.push("bsb-card-span-2");
+    if (meta.tape !== "none") classes.push(`has-tape-${meta.tape}`);
 
-    const top = card.createDiv({ cls: "bsb-slider-top" });
-    const titleWrap = top.createDiv({ cls: "bsb-slider-title-wrap" });
-    titleWrap.createSpan({ cls: "bsb-slider-name", text: slider.name });
+    const card = container.createDiv({ cls: classes.join(" ") });
+
+    const top = card.createDiv({ cls: "bsb-card-top" });
+    const titleBlock = top.createDiv({ cls: "bsb-card-title-block" });
+    titleBlock.createSpan({ cls: "bsb-card-code", text: meta.code });
+    const titleLine = titleBlock.createDiv({ cls: "bsb-card-title-line" });
+    titleLine.createSpan({ cls: "bsb-card-title", text: slider.name });
     if (slider.target) {
-      titleWrap.createSpan({ cls: "bsb-target-badge", text: slider.target });
+      titleLine.createSpan({ cls: "bsb-target-badge", text: slider.target });
     }
 
-    const metaWrap = top.createDiv({ cls: "bsb-slider-meta" });
-    const statusBadge = metaWrap.createSpan({ cls: "bsb-ttl-badge" });
+    const statusBadge = top.createSpan({ cls: "bsb-status-pill" });
 
-    const ttlSelect = metaWrap.createEl("select", { cls: "bsb-ttl-select", attr: { title: "有效期 (TTL)" } });
+    const widgetWrap = card.createDiv({ cls: "bsb-card-body" });
+    let handle!: TactileControlHandle;
+
+    const notePreview = card.createDiv({ cls: "bsb-note-chip is-hidden" });
+
+    const bottom = card.createDiv({ cls: "bsb-card-bottom" });
+    const valueText = bottom.createSpan({ cls: "bsb-value-readout" });
+
+    const actions = bottom.createDiv({ cls: "bsb-card-actions" });
+    const drawerBtn = actions.createEl("button", {
+      type: "button",
+      cls: "bsb-icon-btn",
+      attr: { title: "备注与有效期 (TTL)" },
+    });
+    drawerBtn.appendChild(createIconSvg("note", 12));
+
+    const clearBtn = actions.createEl("button", {
+      type: "button",
+      cls: "bsb-icon-btn",
+      attr: { title: "清除当前值（回到未设置）" },
+    });
+    clearBtn.appendChild(createIconSvg("rotate-ccw", 12));
+
+    if (deletable) {
+      const delBtn = actions.createEl("button", {
+        type: "button",
+        cls: "bsb-icon-btn bsb-danger-text",
+        attr: { title: "删除此滑块" },
+      });
+      delBtn.appendChild(createIconSvg("x", 12));
+      delBtn.addEventListener("click", () => {
+        const idx = this.plugin.data.sliders.findIndex((x) => x.id === slider.id);
+        if (idx >= 0) {
+          this.plugin.data.sliders.splice(idx, 1);
+          this.plugin.scheduleSaveAndSync();
+          this.renderActiveTabBody();
+        }
+      });
+    }
+
+    // Progressive-disclosure drawer for TTL & optional note
+    const drawer = card.createDiv({ cls: "bsb-card-drawer is-hidden" });
+    const ttlSelect = drawer.createEl("select", {
+      cls: "bsb-ttl-select",
+      attr: { title: "有效期 (TTL)" },
+    });
     for (const h of TTL_OPTIONS) {
       const opt = ttlSelect.createEl("option", { value: String(h), text: formatTtlLabel(h) });
       if (h === slider.ttlHours) opt.selected = true;
@@ -634,47 +927,21 @@ export class BrainStateView extends ItemView {
       });
       customOpt.selected = true;
     }
-
-    const clearBtn = metaWrap.createEl("button", {
-      cls: "bsb-icon-btn",
-      text: "置空",
-      attr: { title: "清除当前值（回到未设置）" },
-    });
-
-    if (deletable) {
-      const delBtn = metaWrap.createEl("button", {
-        cls: "bsb-icon-btn bsb-danger-text",
-        text: "×",
-        attr: { title: "删除此滑块" },
-      });
-      delBtn.addEventListener("click", () => {
-        const idx = this.plugin.data.sliders.findIndex((x) => x.id === slider.id);
-        if (idx >= 0) {
-          this.plugin.data.sliders.splice(idx, 1);
-          this.plugin.scheduleSaveAndSync();
-          this.renderActiveTabBody();
-        }
-      });
-    }
-
-    const trackWrap = card.createDiv({ cls: "bsb-track-wrap" });
-    let gaugeHandle!: ReturnType<typeof mountGaugeSlider>;
-
-    const labels = card.createDiv({ cls: "bsb-axis-labels" });
-    labels.createSpan({ cls: "bsb-axis-left", text: slider.leftLabel });
-    if (slider.kind === "bipolar") {
-      labels.createSpan({ cls: "bsb-axis-center", text: slider.centerLabel ?? "无" });
-    }
-    labels.createSpan({ cls: "bsb-axis-right", text: slider.rightLabel });
-
-    const bottom = card.createDiv({ cls: "bsb-slider-bottom" });
-    const valueText = bottom.createSpan({ cls: "bsb-value-readout" });
-    const noteInput = bottom.createEl("input", {
+    const noteInput = drawer.createEl("input", {
       type: "text",
       cls: "bsb-note-input",
-      attr: { placeholder: "可选短备注（如：月末快清零）" },
+      attr: { placeholder: "可选短备注…" },
     });
     noteInput.value = slider.note;
+
+    const toggleDrawer = () => {
+      const opening = drawer.hasClass("is-hidden");
+      drawer.toggleClass("is-hidden", !opening);
+      drawerBtn.toggleClass("is-active", opening);
+      if (opening) noteInput.focus();
+    };
+    drawerBtn.addEventListener("click", toggleDrawer);
+    notePreview.addEventListener("click", toggleDrawer);
 
     const updateRowInPlace = () => {
       const evalRes = evaluateSlider(
@@ -694,8 +961,13 @@ export class BrainStateView extends ItemView {
         statusBadge.setText("已过期");
       }
 
-      valueText.setText(slider.value === null ? "拖动或点击轨道记录" : describeSliderPosition(slider));
+      valueText.setText(slider.value === null ? "未记录 · 轻触控件" : describeSliderPosition(slider));
       clearBtn.disabled = slider.value === null;
+
+      const trimmedNote = slider.note.trim();
+      notePreview.toggleClass("is-hidden", !trimmedNote);
+      notePreview.setText(trimmedNote ? `备注：${trimmedNote}` : "");
+      drawerBtn.toggleClass("has-note", Boolean(trimmedNote));
     };
 
     const recordHistoryDebounced = () => {
@@ -720,21 +992,32 @@ export class BrainStateView extends ItemView {
       this.historyTimers.set(slider.id, timer);
     };
 
-    gaugeHandle = mountGaugeSlider(trackWrap, {
+    handle = mountTactileWidget(widgetWrap, {
       kind: slider.kind,
+      widgetType: meta.widgetType,
+      accent: meta.accent,
       initialValue: slider.value,
       ariaLabel: slider.target ? `${slider.name} ${slider.target}` : slider.name,
+      leftLabel: slider.leftLabel,
+      centerLabel: slider.centerLabel,
+      rightLabel: slider.rightLabel,
+      radioStops: meta.radioStops,
+      expressionMode: meta.expressionMode,
+      invertDisplayPercent: meta.invertDisplayPercent,
+      seed: hashSeed(slider.id),
       onInput: (val) => {
         slider.value = val;
         slider.updatedAt = formatLocalIso(new Date());
         updateRowInPlace();
         onChangeSideEffect?.();
+        this.refreshFooterDots();
         this.plugin.scheduleSaveAndSync();
       },
       onCommit: () => {
         recordHistoryDebounced();
       },
     });
+    this.activeWidgetHandles.push(handle);
 
     this.sliderRowUpdaterMap.set(slider.id, updateRowInPlace);
     updateRowInPlace();
@@ -743,6 +1026,7 @@ export class BrainStateView extends ItemView {
       slider.ttlHours = Number(ttlSelect.value) || 24;
       updateRowInPlace();
       onChangeSideEffect?.();
+      this.refreshFooterDots();
       this.plugin.scheduleSaveAndSync();
     });
 
@@ -751,12 +1035,13 @@ export class BrainStateView extends ItemView {
       if (slider.value === null && slider.note.trim().length > 0) {
         slider.value = 0;
         slider.updatedAt = formatLocalIso(new Date());
-        gaugeHandle.setValue(0);
+        handle.setValue(0);
       } else if (slider.value !== null) {
         slider.updatedAt = formatLocalIso(new Date());
       }
       updateRowInPlace();
       onChangeSideEffect?.();
+      this.refreshFooterDots();
       this.plugin.scheduleSaveAndSync();
     });
 
@@ -765,9 +1050,10 @@ export class BrainStateView extends ItemView {
       slider.updatedAt = null;
       slider.note = "";
       noteInput.value = "";
-      gaugeHandle.setValue(null);
+      handle.setValue(null);
       updateRowInPlace();
       onChangeSideEffect?.();
+      this.refreshFooterDots();
       this.plugin.scheduleSaveAndSync();
     });
   }
@@ -878,10 +1164,10 @@ export class BrainStateView extends ItemView {
 
     const wrap = parent.createDiv({ cls: "bsb-task-wrap" });
 
-    // Top selector bar
+    // Hand-drawn compact top selector bar
     const topBar = wrap.createDiv({ cls: "bsb-task-topbar" });
     const selectorGroup = topBar.createDiv({ cls: "bsb-tool-group" });
-    selectorGroup.createSpan({ cls: "bsb-subbar-hint", text: "当前任务：" });
+    selectorGroup.createSpan({ cls: "bsb-card-code", text: "TASK" });
 
     const taskSelect = selectorGroup.createEl("select", { cls: "bsb-task-select" });
     for (const p of this.plugin.data.taskPanels) {
@@ -899,7 +1185,8 @@ export class BrainStateView extends ItemView {
       cls: "bsb-mini-input",
       attr: { placeholder: "输入新任务名…" },
     });
-    const newTaskBtn = selectorGroup.createEl("button", { cls: "bsb-btn-sm", text: "+ 新建任务" });
+    const newTaskBtn = selectorGroup.createEl("button", { type: "button", cls: "bsb-btn-sm" });
+    makeIconBtnContent(newTaskBtn, "plus", "新建", 12);
     const submitNewTask = () => {
       const title = newTaskInput.value.trim();
       if (!title) return;
@@ -914,25 +1201,25 @@ export class BrainStateView extends ItemView {
       if (e.key === "Enter" && !e.isComposing) submitNewTask();
     });
 
-    const pickTodoBtn = selectorGroup.createEl("button", {
-      cls: "bsb-btn-sm",
-      text: "+ 从待办选任务",
-    });
+    const pickTodoBtn = selectorGroup.createEl("button", { type: "button", cls: "bsb-btn-sm" });
+    makeIconBtnContent(pickTodoBtn, "layers", "从待办选", 12);
     pickTodoBtn.addEventListener("click", () => {
       void this.pickTodoAsTask();
     });
 
     const pickBoardBtn = selectorGroup.createEl("button", {
+      type: "button",
       cls: "bsb-btn-sm bsb-jump-btn",
-      text: "+ 从分类板引入",
       attr: { title: "从「脑草稿 · 杂物分类板」导入卡片并按所在区域自动预设滑块" },
     });
+    makeIconBtnContent(pickBoardBtn, "arrow-up-right", "从分类板引入", 12);
     pickBoardBtn.addEventListener("click", () => {
       void this.pickFromSortingBoard();
     });
 
     const rightBtns = topBar.createDiv({ cls: "bsb-tool-group" });
-    const resetBtn = rightBtns.createEl("button", { cls: "bsb-btn-sm", text: "重置滑块" });
+    const resetBtn = rightBtns.createEl("button", { type: "button", cls: "bsb-btn-sm" });
+    makeIconBtnContent(resetBtn, "rotate-ccw", "重置", 12);
     resetBtn.addEventListener("click", () => {
       for (const s of task.sliders) {
         s.value = null;
@@ -945,9 +1232,11 @@ export class BrainStateView extends ItemView {
     });
 
     const delTaskBtn = rightBtns.createEl("button", {
+      type: "button",
       cls: "bsb-btn-sm bsb-danger-text",
-      text: "删除此任务",
+      attr: { title: "删除此任务" },
     });
+    makeIconBtnContent(delTaskBtn, "trash", "删除", 12);
     delTaskBtn.disabled = this.plugin.data.taskPanels.length <= 1;
     delTaskBtn.addEventListener("click", () => {
       if (this.plugin.data.taskPanels.length <= 1) return;
@@ -957,13 +1246,18 @@ export class BrainStateView extends ItemView {
       this.renderActiveTabBody();
     });
 
-    // Two-column grid: Sliders (left) + Live Compiled Snapshot (right)
+    // Container-responsive 2-column grid
     const grid = wrap.createDiv({ cls: "bsb-task-grid" });
     const leftCol = grid.createDiv({ cls: "bsb-task-left" });
     const rightCol = grid.createDiv({ cls: "bsb-task-right" });
 
-    // Optional Task Context inputs
-    const ctxCard = leftCol.createDiv({ cls: "bsb-context-card" });
+    // Optional Task Context Card
+    const ctxCard = leftCol.createDiv({ cls: "bsb-card bsb-context-card" });
+    const ctxTop = ctxCard.createDiv({ cls: "bsb-card-top" });
+    const ctxTitle = ctxTop.createDiv({ cls: "bsb-card-title-block" });
+    ctxTitle.createSpan({ cls: "bsb-card-code", text: "CONTEXT" });
+    ctxTitle.createSpan({ cls: "bsb-card-title", text: "任务便签（可选）" });
+
     const titleEditRow = ctxCard.createDiv({ cls: "bsb-context-row" });
     titleEditRow.createSpan({ cls: "bsb-context-label", text: "任务标题" });
     const titleIn = titleEditRow.createEl("input", { type: "text", cls: "bsb-context-input" });
@@ -1006,11 +1300,12 @@ export class BrainStateView extends ItemView {
       this.plugin.scheduleSaveOnly();
     });
 
-    // Task Sliders
+    // Task Tactile Widgets Grid
     const slidersSec = leftCol.createDiv({ cls: "bsb-section" });
     const slidersHead = slidersSec.createDiv({ cls: "bsb-section-head" });
-    slidersHead.createEl("h3", { text: "针对此任务的状态滑块" });
-    const addTaskSliderBtn = slidersHead.createEl("button", { cls: "bsb-btn-sm", text: "+ 添加任务滑块" });
+    slidersHead.createEl("h3", { text: "针对此任务的状态控件" });
+    const addTaskSliderBtn = slidersHead.createEl("button", { type: "button", cls: "bsb-btn-sm" });
+    makeIconBtnContent(addTaskSliderBtn, "plus", "添加任务滑块", 12);
 
     const taskCustomForm = slidersSec.createDiv({ cls: "bsb-custom-form is-hidden" });
     addTaskSliderBtn.addEventListener("click", () => {
@@ -1036,19 +1331,28 @@ export class BrainStateView extends ItemView {
       "task-quota-willing",
     ]);
 
-    for (const slider of task.sliders) {
-      this.renderTaskSliderRow(slidersSec, task, slider, !builtInTaskIds.has(slider.id));
-    }
+    const taskGrid = slidersSec.createDiv({ cls: "bsb-bento-grid" });
+    task.sliders.forEach((slider, idx) => {
+      this.renderTaskTactileCard(
+        taskGrid,
+        task,
+        slider,
+        !builtInTaskIds.has(slider.id),
+        getTaskWidgetMeta(slider, idx + 1),
+      );
+    });
 
-    // Right Column: Live Compiled Snapshot Panel
-    const snapCard = rightCol.createDiv({ cls: "bsb-snapshot-card" });
+    // Right Column: Taped Snapshot Card
+    const snapCard = rightCol.createDiv({ cls: "bsb-card bsb-snapshot-card has-tape-peach" });
     const snapHead = snapCard.createDiv({ cls: "bsb-snapshot-head" });
-    snapHead.createEl("h3", { text: "实时编译 · 任务状态快照" });
+    const snapTitleBlock = snapHead.createDiv({ cls: "bsb-card-title-block" });
+    snapTitleBlock.createSpan({ cls: "bsb-card-code", text: "SNAPSHOT" });
+    snapTitleBlock.createEl("h3", { cls: "bsb-card-title", text: "任务状态快照" });
 
     const toggleLabel = snapHead.createEl("label", { cls: "bsb-checkbox-label" });
     const includeCb = toggleLabel.createEl("input", { type: "checkbox" });
     includeCb.checked = task.includeGlobalContext;
-    toggleLabel.createSpan({ text: "附带当前有效全局状态" });
+    toggleLabel.createSpan({ text: "附带全局状态" });
     includeCb.addEventListener("change", () => {
       task.includeGlobalContext = includeCb.checked;
       task.updatedAt = formatLocalIso(new Date());
@@ -1061,23 +1365,26 @@ export class BrainStateView extends ItemView {
 
     const snapActions = snapCard.createDiv({ cls: "bsb-snapshot-actions" });
     const copyBtn = snapActions.createEl("button", {
+      type: "button",
       cls: "bsb-btn bsb-btn-primary",
-      text: "📋 一键复制快照（粘贴给 Agent）",
     });
+    makeIconBtnContent(copyBtn, "copy", "一键复制快照", 13);
     copyBtn.addEventListener("click", async () => {
       const text = renderTaskSnapshotMarkdown(task, this.plugin.data, new Date());
       try {
         await navigator.clipboard.writeText(text);
+        makeIconBtnContent(copyBtn, "check", "已复制 ✓", 13);
         new Notice("已复制任务状态快照，可直接粘贴给 Agent");
+        window.setTimeout(() => {
+          makeIconBtnContent(copyBtn, "copy", "一键复制快照", 13);
+        }, 1800);
       } catch {
         new Notice("复制失败，请手动选中上方快照复制");
       }
     });
 
-    const saveTaskBtn = snapActions.createEl("button", {
-      cls: "bsb-btn",
-      text: "📌 保存到个人记录",
-    });
+    const saveTaskBtn = snapActions.createEl("button", { type: "button", cls: "bsb-btn" });
+    makeIconBtnContent(saveTaskBtn, "stamp", "保存记录", 13);
     saveTaskBtn.addEventListener("click", async () => {
       saveTaskBtn.disabled = true;
       try {
@@ -1086,33 +1393,59 @@ export class BrainStateView extends ItemView {
         saveTaskBtn.disabled = false;
       }
     });
+
+    this.renderFooter(wrap);
   }
 
-  private renderTaskSliderRow(
+  private renderTaskTactileCard(
     container: HTMLElement,
     task: TaskStatePanel,
     slider: SliderDef,
     deletable: boolean,
+    meta: TactileWidgetMeta,
   ): void {
-    const card = container.createDiv({ cls: "bsb-slider-card" });
+    const classes = ["bsb-card", `is-accent-${meta.accent}`];
+    if (meta.spanTwo) classes.push("bsb-card-span-2");
+    if (meta.tape !== "none") classes.push(`has-tape-${meta.tape}`);
+    const card = container.createDiv({ cls: classes.join(" ") });
 
-    const top = card.createDiv({ cls: "bsb-slider-top" });
-    top.createDiv({ cls: "bsb-slider-title-wrap" }).createSpan({
-      cls: "bsb-slider-name",
-      text: slider.name,
-    });
+    const top = card.createDiv({ cls: "bsb-card-top" });
+    const titleBlock = top.createDiv({ cls: "bsb-card-title-block" });
+    titleBlock.createSpan({ cls: "bsb-card-code", text: meta.code });
+    titleBlock.createSpan({ cls: "bsb-card-title", text: slider.name });
 
-    const metaWrap = top.createDiv({ cls: "bsb-slider-meta" });
-    const clearBtn = metaWrap.createEl("button", {
+    const statusBadge = top.createSpan({ cls: "bsb-status-pill" });
+
+    const widgetWrap = card.createDiv({ cls: "bsb-card-body" });
+    let handle!: TactileControlHandle;
+
+    const notePreview = card.createDiv({ cls: "bsb-note-chip is-hidden" });
+
+    const bottom = card.createDiv({ cls: "bsb-card-bottom" });
+    const valueText = bottom.createSpan({ cls: "bsb-value-readout" });
+
+    const actions = bottom.createDiv({ cls: "bsb-card-actions" });
+    const drawerBtn = actions.createEl("button", {
+      type: "button",
       cls: "bsb-icon-btn",
-      text: "置空",
+      attr: { title: "补充说明" },
     });
+    drawerBtn.appendChild(createIconSvg("note", 12));
+
+    const clearBtn = actions.createEl("button", {
+      type: "button",
+      cls: "bsb-icon-btn",
+      attr: { title: "置空" },
+    });
+    clearBtn.appendChild(createIconSvg("rotate-ccw", 12));
 
     if (deletable) {
-      const delBtn = metaWrap.createEl("button", {
+      const delBtn = actions.createEl("button", {
+        type: "button",
         cls: "bsb-icon-btn bsb-danger-text",
-        text: "×",
+        attr: { title: "删除此滑块" },
       });
+      delBtn.appendChild(createIconSvg("x", 12));
       delBtn.addEventListener("click", () => {
         task.sliders = task.sliders.filter((x) => x.id !== slider.id);
         task.updatedAt = formatLocalIso(new Date());
@@ -1121,37 +1454,50 @@ export class BrainStateView extends ItemView {
       });
     }
 
-    const trackWrap = card.createDiv({ cls: "bsb-track-wrap" });
-    let gaugeHandle!: ReturnType<typeof mountGaugeSlider>;
-
-    const labels = card.createDiv({ cls: "bsb-axis-labels" });
-    labels.createSpan({ cls: "bsb-axis-left", text: slider.leftLabel });
-    if (slider.kind === "bipolar") {
-      labels.createSpan({ cls: "bsb-axis-center", text: slider.centerLabel ?? "平衡" });
-    }
-    labels.createSpan({ cls: "bsb-axis-right", text: slider.rightLabel });
-
-    const bottom = card.createDiv({ cls: "bsb-slider-bottom" });
-    const valueText = bottom.createSpan({ cls: "bsb-value-readout" });
-    const noteInput = bottom.createEl("input", {
+    const drawer = card.createDiv({ cls: "bsb-card-drawer is-hidden" });
+    const noteInput = drawer.createEl("input", {
       type: "text",
       cls: "bsb-note-input",
       attr: { placeholder: "可选补充说明…" },
     });
     noteInput.value = slider.note;
 
+    const toggleDrawer = () => {
+      const opening = drawer.hasClass("is-hidden");
+      drawer.toggleClass("is-hidden", !opening);
+      drawerBtn.toggleClass("is-active", opening);
+      if (opening) noteInput.focus();
+    };
+    drawerBtn.addEventListener("click", toggleDrawer);
+    notePreview.addEventListener("click", toggleDrawer);
+
     const updateRow = () => {
       const isUnset = slider.value === null;
       card.toggleClass("is-unset", isUnset);
       card.toggleClass("is-active", !isUnset);
-      valueText.setText(isUnset ? "拖动或点击轨道记录" : describeSliderPosition(slider));
+      statusBadge.setText(isUnset ? "未设置" : `${slider.value! > 0 && slider.kind === "bipolar" ? "+" : ""}${slider.value}`);
+      valueText.setText(isUnset ? "未记录 · 轻触控件" : describeSliderPosition(slider));
       clearBtn.disabled = isUnset;
+
+      const trimmedNote = slider.note.trim();
+      notePreview.toggleClass("is-hidden", !trimmedNote);
+      notePreview.setText(trimmedNote ? `备注：${trimmedNote}` : "");
+      drawerBtn.toggleClass("has-note", Boolean(trimmedNote));
     };
 
-    gaugeHandle = mountGaugeSlider(trackWrap, {
+    handle = mountTactileWidget(widgetWrap, {
       kind: slider.kind,
+      widgetType: meta.widgetType,
+      accent: meta.accent,
       initialValue: slider.value,
       ariaLabel: slider.name,
+      leftLabel: slider.leftLabel,
+      centerLabel: slider.centerLabel,
+      rightLabel: slider.rightLabel,
+      radioStops: meta.radioStops,
+      expressionMode: meta.expressionMode,
+      invertDisplayPercent: meta.invertDisplayPercent,
+      seed: hashSeed(slider.id),
       onInput: (val) => {
         const now = formatLocalIso(new Date());
         slider.value = val;
@@ -1162,6 +1508,7 @@ export class BrainStateView extends ItemView {
         this.plugin.scheduleSaveOnly();
       },
     });
+    this.activeWidgetHandles.push(handle);
 
     updateRow();
 
@@ -1171,7 +1518,7 @@ export class BrainStateView extends ItemView {
       if (slider.value === null && slider.note.trim().length > 0) {
         slider.value = 0;
         slider.updatedAt = now;
-        gaugeHandle.setValue(0);
+        handle.setValue(0);
       }
       task.updatedAt = now;
       updateRow();
@@ -1184,11 +1531,19 @@ export class BrainStateView extends ItemView {
       slider.note = "";
       slider.updatedAt = null;
       noteInput.value = "";
-      gaugeHandle.setValue(null);
+      handle.setValue(null);
       task.updatedAt = formatLocalIso(new Date());
       updateRow();
       this.refreshTaskSnapshotPreview();
       this.plugin.scheduleSaveOnly();
     });
   }
+}
+
+function hashSeed(id: string): number {
+  let h = 17;
+  for (let i = 0; i < id.length; i++) {
+    h = (h * 31 + id.charCodeAt(i)) % 997;
+  }
+  return h;
 }

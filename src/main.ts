@@ -181,6 +181,14 @@ export default class BrainStatePlugin extends Plugin {
     await this.saveData(this.data);
   }
 
+  public refreshViewsTheme(): void {
+    for (const leaf of this.app.workspace.getLeavesOfType(BRAIN_STATE_VIEW_TYPE)) {
+      if (leaf.view instanceof BrainStateView) {
+        leaf.view.applyThemeMode();
+      }
+    }
+  }
+
   public scheduleSaveOnly(): void {
     if (this.saveSyncTimer !== null) {
       window.clearTimeout(this.saveSyncTimer);

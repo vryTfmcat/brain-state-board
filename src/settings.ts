@@ -16,6 +16,21 @@ export class BrainStateSettingTab extends PluginSettingTab {
     new Setting(containerEl).setName("脑脑仪表盘 · 设置").setHeading();
 
     new Setting(containerEl)
+      .setName("仪表盘皮肤")
+      .setDesc("默认跟随 Obsidian 浅/深色主题，也可切换为手绘暖纸（Peach Soda）质感")
+      .addDropdown((dropdown) =>
+        dropdown
+          .addOption("obsidian", "跟随 Obsidian 主题（默认）")
+          .addOption("sketchbook", "手绘暖纸（Peach Soda）")
+          .setValue(this.plugin.data.settings.themeMode ?? "obsidian")
+          .onChange(async (val) => {
+            this.plugin.data.settings.themeMode = val === "sketchbook" ? "sketchbook" : "obsidian";
+            await this.plugin.saveDataOnly();
+            this.plugin.refreshViewsTheme();
+          }),
+      );
+
+    new Setting(containerEl)
       .setName("统一保存目录")
       .setDesc(this.plugin.data.settings.stateDir === this.plugin.data.settings.sliderRecordDir
         ? this.plugin.data.settings.stateDir

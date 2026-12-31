@@ -2,6 +2,7 @@ export type SliderCategory = "quota" | "cognitive" | "custom";
 export type CognitiveGroup = "body_time" | "intent_collab";
 export type SliderKind = "bipolar" | "unipolar";
 export type SliderStatus = "active" | "recent_expired" | "expired" | "unset";
+export type BoardThemeMode = "obsidian" | "sketchbook";
 
 export interface SliderDef {
   id: string;
@@ -54,6 +55,7 @@ export interface PluginSettings {
   maxTodos: number;
   recentExpiredDays: number;
   includeAgentSurplusPool: boolean;
+  themeMode?: BoardThemeMode;
 }
 
 export interface PluginData {
